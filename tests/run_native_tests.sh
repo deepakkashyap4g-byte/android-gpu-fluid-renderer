@@ -10,6 +10,8 @@ if [[ -n "${RENDERER_GLES_INCLUDE:-}" ]]; then INCLUDES+=(-I"$RENDERER_GLES_INCL
 FLAGS=(-std=c++17 -O1 -fno-exceptions -DTINYGLTF_NOEXCEPTION -DJSON_NOEXCEPTION)
 LIBS=(-l:libEGL.so.1 -l:libGLESv2.so.2)
 
+g++ "${FLAGS[@]}" "${INCLUDES[@]}" tests/encoder_rotation_gles.cpp "${LIBS[@]}" -o "$RENDERER_TEST_BUILD/encoder_rotation_gles"
+LIBGL_ALWAYS_SOFTWARE=1 "$RENDERER_TEST_BUILD/encoder_rotation_gles"
 g++ "${FLAGS[@]}" -I"$CPP" tests/vertex_shader_compat_test.cpp -o "$RENDERER_TEST_BUILD/vertex_shader_compat_test"
 "$RENDERER_TEST_BUILD/vertex_shader_compat_test"
 g++ "${FLAGS[@]}" "${INCLUDES[@]}" tests/project_config_test.cpp "$CPP/ProjectConfig.cpp" -o "$RENDERER_TEST_BUILD/project_config_test"

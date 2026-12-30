@@ -9,7 +9,7 @@ object NativeFluidRenderer {
     external fun nativeStepPreviewFrame(frameIdx: Int, fps: Float): Boolean
     external fun nativeGetTimings(isExport: Boolean): FloatArray
     external fun nativeLastError(isExport: Boolean): String
-    external fun nativeStartExport(surface: Surface, projectDir: String, width: Int, height: Int, qualityIdx: Int): Boolean
+    external fun nativeStartExport(surface: Surface, projectDir: String, width: Int, height: Int, qualityIdx: Int, rotationDegrees: Int): Boolean
     external fun nativeRenderExportFrame(frameIdx: Int, fps: Float, ptsNs: Long): Boolean
     external fun nativeStopExport()
     external fun nativeReleasePreview()

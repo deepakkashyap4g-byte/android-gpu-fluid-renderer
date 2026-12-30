@@ -212,3 +212,23 @@ The actual corrected Borewell GLB was also loaded and rendered at 0, 8, 22, 32, 
 ## Dependencies and notices
 
 The repository retains its vendored tinygltf, stb and GLM and existing GLES compute water implementation. Notices are in `THIRD_PARTY_LICENSES/`.
+
+## Hot 30 portrait encoder fix (1.3.2)
+
+AVC selection probes vendor encoders even when their capability tables reject a
+portrait size, and includes MediaTek codecs with inconsistent software/hardware
+flags. It first attempts the requested size with BT.709, vendor color defaults,
+then baseline AVC at up to 8 Mbps. Failed attempts release their surfaces/codecs
+and report the codec name, geometry and diagnostic error.
+
+If direct 1080×1920 encoding fails, the renderer retains its 1080×1920 camera,
+textures and full-resolution frame. A GLES pass rotates the finished frame CCW
+into a 1920×1080 encoder surface. MP4 carries a 90-degree clockwise orientation
+hint, so compatible players display it upright at 1080×1920. No resolution or
+FPS reduction occurs. Editors that ignore MP4 rotation metadata need to apply
+that display rotation. The selected codec/storage orientation appears in the
+render progress. This does not guarantee a phone's driver will accept export.
+
+Tests cover candidate classification and geometry planning, plus a full-size
+GLES corner-color test for rotation direction and resource cleanup. Device
+MediaCodec and final phone playback still need physical Hot 30 validation.
