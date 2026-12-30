@@ -1,5 +1,6 @@
 #include "SSFRRenderer.h"
 #include "ShaderUtils.h"
+#include "VertexShaderCompat.h"
 #include <glm/gtc/matrix_transform.hpp>
 #include <glm/gtc/type_ptr.hpp>
 #include <chrono>
@@ -43,11 +44,19 @@ bool SSFRRenderer::init(const ProjectConfig& cfg, const GpuCapabilities& caps, i
 
     progSkybox_    = ShaderUtils::linkGraphicsProgram(cfg.shaderPath("skybox.vert"), cfg.shaderPath("skybox.frag"));
     if (fluidEnabled_) {
-    progDepth_     = ShaderUtils::linkGraphicsProgram(cfg.shaderPath("fluid_depth.vert"), cfg.shaderPath("fluid_depth.frag"));
-    progThickness_ = ShaderUtils::linkGraphicsProgram(cfg.shaderPath("fluid_depth.vert"), cfg.shaderPath("fluid_thickness.frag"));
+    waterVertexAttributes_ = caps.maxVertexSSBOBlocks < 1;
+    auto waterProgram = [&](const char* vert, const char* frag, bool splash) -> GLuint {
+        const auto vertexPath = cfg.shaderPath(vert);
+        if (!waterVertexAttributes_) return ShaderUtils::linkGraphicsProgram(vertexPath, cfg.shaderPath(frag));
+        std::string source = ShaderUtils::readTextFile(vertexPath);
+        if (!vertexcompat::waterWithAttributes(source, splash)) return 0;
+        return ShaderUtils::linkGraphicsProgramSource(source, vertexPath, cfg.shaderPath(frag));
+    };
+    progDepth_     = waterProgram("fluid_depth.vert", "fluid_depth.frag", false);
+    progThickness_ = waterProgram("fluid_depth.vert", "fluid_thickness.frag", false);
     progSmooth_    = ShaderUtils::linkGraphicsProgram(cfg.shaderPath("quad.vert"), cfg.shaderPath("fluid_smoothing.frag"));
     progWater_     = ShaderUtils::linkGraphicsProgram(cfg.shaderPath("quad.vert"), cfg.shaderPath("water_surface.frag"));
-    progSplash_    = ShaderUtils::linkGraphicsProgram(cfg.shaderPath("splash.vert"), cfg.shaderPath("splash.frag"));
+    progSplash_    = waterProgram("splash.vert", "splash.frag", true);
     }
     progPostAA_    = ShaderUtils::linkGraphicsProgram(cfg.shaderPath("quad.vert"), bundledPostPath(cfg, "post_aa.frag"));
 
@@ -59,6 +68,10 @@ bool SSFRRenderer::init(const ProjectConfig& cfg, const GpuCapabilities& caps, i
     }
 
     glGenVertexArrays(1, &emptyVao_);
+    if (fluidEnabled_ && waterVertexAttributes_) {
+        glGenVertexArrays(1, &particleVao_);
+        glGenVertexArrays(1, &splashVao_);
+    }
     if (!createTargets(caps)) { release(); return false; }
     return true;
 }
@@ -90,7 +103,7 @@ bool SSFRRenderer::createTargets(const GpuCapabilities& caps) {
     glGenFramebuffers(2, fboFluidDepth_);
     for (int i = 0; i < 2; ++i) {
         glBindFramebuffer(GL_FRAMEBUFFER, fboFluidDepth_[i]);
-        texFluidDepth_[i] = makeTex2D(fluidW_, fluidH_, caps.fluidDepthInternalFormat, GL_RG, caps.fluidDepthInternalFormat == GL_RG32F ? GL_FLOAT : GL_HALF_FLOAT, GL_NEAREST);
+        texFluidDepth_[i] = makeTex2D(fluidW_, fluidH_, caps.fluidDepthInternalFormat, caps.fluidDepthInternalFormat == GL_RGBA16F ? GL_RGBA : GL_RG, caps.fluidDepthInternalFormat == GL_RG32F ? GL_FLOAT : GL_HALF_FLOAT, GL_NEAREST);
         glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, texFluidDepth_[i], 0);
         if (i == 0) {
             glFramebufferRenderbuffer(GL_FRAMEBUFFER, GL_DEPTH_ATTACHMENT, GL_RENDERBUFFER, rboFluidDepth_);
@@ -101,7 +114,7 @@ bool SSFRRenderer::createTargets(const GpuCapabilities& caps) {
     // Pass 3: Additive thickness FBO
     glGenFramebuffers(1, &fboThickness_);
     glBindFramebuffer(GL_FRAMEBUFFER, fboThickness_);
-    texThickness_ = makeTex2D(fluidW_, fluidH_, caps.fluidThicknessInternalFormat, GL_RG, GL_HALF_FLOAT);
+    texThickness_ = makeTex2D(fluidW_, fluidH_, caps.fluidThicknessInternalFormat, caps.fluidThicknessInternalFormat == GL_RGBA16F ? GL_RGBA : GL_RG, GL_HALF_FLOAT);
     glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, texThickness_, 0);
 
     if (!complete("Fluid thickness")) return false;
@@ -166,9 +179,11 @@ bool SSFRRenderer::renderFrame(const ProjectConfig& cfg, FluidEngine& fluid, Glt
     glDepthMask(GL_TRUE);
     const GLuint wetness = fluidEnabled_ ? fluid.getWetnessTexture() : 0;
     scene.renderOpaque(cfg, view, proj, camPos, wetness, clayProgress);
+    if (!scene.getLastError().empty()) { lastError_ = scene.getLastError(); return false; }
     // Sorted glTF alpha materials are retained in the background image used for refraction.
     // Intersecting transparent meshes still require authoring their draw order or avoiding overlap.
     scene.renderTransparent(cfg, view, proj, camPos, wetness, clayProgress);
+    if (!scene.getLastError().empty()) { lastError_ = scene.getLastError(); return false; }
     glBindVertexArray(emptyVao_);
     glDisable(GL_CULL_FACE);
     GLuint outputColor = texSceneColor_;
@@ -193,8 +208,19 @@ bool SSFRRenderer::renderFrame(const ProjectConfig& cfg, FluidEngine& fluid, Glt
     glActiveTexture(GL_TEXTURE0);
     glBindTexture(GL_TEXTURE_2D, texSceneDepth_);
     glUniform1i(glGetUniformLocation(progDepth_, "uSceneDepthTex"), 0);
-    glBindBufferBase(GL_SHADER_STORAGE_BUFFER, 1, fluid.getParticleSSBO());
-    glBindVertexArray(emptyVao_);
+    if (waterVertexAttributes_) {
+        // Reuse the compute buffer as a VBO without any CPU read-back.
+        glMemoryBarrier(GL_VERTEX_ATTRIB_ARRAY_BARRIER_BIT);
+        glBindVertexArray(particleVao_);
+        glBindBuffer(GL_ARRAY_BUFFER, fluid.getParticleSSBO());
+        for (GLuint i = 0; i < 4; ++i) {
+            glEnableVertexAttribArray(i);
+            glVertexAttribPointer(i, 4, GL_FLOAT, GL_FALSE, 64, reinterpret_cast<const void*>(size_t(i) * 16));
+        }
+    } else {
+        glBindBufferBase(GL_SHADER_STORAGE_BUFFER, 1, fluid.getParticleSSBO());
+        glBindVertexArray(emptyVao_);
+    }
     glDrawArrays(GL_POINTS, 0, (GLsizei)fluid.getNumParticles());
 
     // PASS 3: Additive fluid thickness accumulation
@@ -217,6 +243,7 @@ bool SSFRRenderer::renderFrame(const ProjectConfig& cfg, FluidEngine& fluid, Glt
     glDrawArrays(GL_POINTS, 0, (GLsizei)fluid.getNumParticles());
     glDisable(GL_BLEND);
 
+    glBindVertexArray(emptyVao_);
     // PASS 4: Edge-preserving Narrow-Range Depth Filter (separable horizontal + vertical passes)
     glUseProgram(progSmooth_);
     float projScale = proj[1][1] * float(fluidH_) * 0.5f;
@@ -289,8 +316,19 @@ bool SSFRRenderer::renderFrame(const ProjectConfig& cfg, FluidEngine& fluid, Glt
         glUniform3fv(glGetUniformLocation(progSplash_, "uSunColor"), 1, glm::value_ptr(sunCol));
         glActiveTexture(GL_TEXTURE0); glBindTexture(GL_TEXTURE_2D, texSceneDepth_);
         glUniform1i(glGetUniformLocation(progSplash_, "uSceneDepthTex"), 0);
-        glBindBufferBase(GL_SHADER_STORAGE_BUFFER, 5, fluid.getSplashSSBO());
+        if (waterVertexAttributes_) {
+            glMemoryBarrier(GL_VERTEX_ATTRIB_ARRAY_BARRIER_BIT);
+            glBindVertexArray(splashVao_);
+            glBindBuffer(GL_ARRAY_BUFFER, fluid.getSplashSSBO());
+            for (GLuint i = 0; i < 2; ++i) {
+                glEnableVertexAttribArray(i);
+                glVertexAttribPointer(i, 4, GL_FLOAT, GL_FALSE, 32, reinterpret_cast<const void*>(size_t(i) * 16));
+            }
+        } else {
+            glBindBufferBase(GL_SHADER_STORAGE_BUFFER, 5, fluid.getSplashSSBO());
+        }
         glDrawArrays(GL_POINTS, 0, (GLsizei)fluid.getMaxSplashParticles());
+        glBindVertexArray(emptyVao_);
         glDisable(GL_BLEND);
     }
 
@@ -372,4 +410,7 @@ void SSFRRenderer::release() {
     delProg(progSkybox_); delProg(progDepth_); delProg(progThickness_); delProg(progSmooth_);
     delProg(progWater_); delProg(progSplash_); delProg(progPostAA_);
     if (emptyVao_) { glDeleteVertexArrays(1, &emptyVao_); emptyVao_ = 0; }
+    if (particleVao_) { glDeleteVertexArrays(1, &particleVao_); particleVao_ = 0; }
+    if (splashVao_) { glDeleteVertexArrays(1, &splashVao_); splashVao_ = 0; }
+    waterVertexAttributes_ = false;
 }

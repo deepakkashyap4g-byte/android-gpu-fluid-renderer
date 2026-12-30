@@ -12,6 +12,7 @@ struct GpuCapabilities {
     bool supportsFloatLinear = false;
     GLint maxComputeWorkGroupInvocations = 128;
     GLint maxSSBOBindings = 4;
+    GLint maxVertexSSBOBlocks = 0;
     GLint maxTextureSize = 4096;
 
     GLenum fluidDepthInternalFormat = GL_RG16F;

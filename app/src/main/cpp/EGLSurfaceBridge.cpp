@@ -1,5 +1,6 @@
 #include "EGLSurfaceBridge.h"
 #include <android/log.h>
+#include <initializer_list>
 
 #define LOGE(...) __android_log_print(ANDROID_LOG_ERROR, "EGLBridge", __VA_ARGS__)
 
@@ -10,17 +11,24 @@ bool EGLSurfaceBridge::init(ANativeWindow* encoderWindow) {
     EGLint maj = 0, min = 0;
     if (!eglInitialize(display_, &maj, &min)) return false;
 
-    const EGLint configAttribs[] = {
-        EGL_RENDERABLE_TYPE, EGL_OPENGL_ES3_BIT,
-        EGL_RED_SIZE, 8, EGL_GREEN_SIZE, 8, EGL_BLUE_SIZE, 8, EGL_ALPHA_SIZE, 8,
-        EGL_DEPTH_SIZE, 24,
-        EGL_RECORDABLE_ANDROID, 1,
-        EGL_NONE
-    };
+    // An encoder window only needs RGB; the scene uses offscreen depth FBOs.
+    // Requiring 24-bit window depth and an alpha channel excluded valid
+    // recordable configs on some Mali/PowerVR Android implementations.
+    if (!eglBindAPI(EGL_OPENGL_ES_API)) return false;
     EGLConfig config = nullptr;
     EGLint numConfigs = 0;
-    if (!eglChooseConfig(display_, configAttribs, &config, 1, &numConfigs) || numConfigs < 1) {
-        LOGE("eglChooseConfig failed for recordable GLES3 surface");
+    for (const EGLint alpha : {8, 0}) {
+        const EGLint attribs[] = {
+            EGL_SURFACE_TYPE, EGL_WINDOW_BIT,
+            EGL_RENDERABLE_TYPE, EGL_OPENGL_ES3_BIT,
+            EGL_RED_SIZE, 8, EGL_GREEN_SIZE, 8, EGL_BLUE_SIZE, 8,
+            EGL_ALPHA_SIZE, alpha, EGL_RECORDABLE_ANDROID, 1, EGL_NONE
+        };
+        if (eglChooseConfig(display_, attribs, &config, 1, &numConfigs) && numConfigs > 0) break;
+        numConfigs = 0;
+    }
+    if (numConfigs < 1) {
+        LOGE("No recordable RGB888 GLES3 window config");
         return false;
     }
 

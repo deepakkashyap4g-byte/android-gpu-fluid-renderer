@@ -1,8 +1,39 @@
 # GPU Scene & Water Renderer
 
-Native Android OpenGL ES 3.2 renderer for **animated GLB scenes, optional GPU water, and hardware H.264 MP4 export**. Final frames are rendered on the Android device. The runtime uses tinygltf, GLM, GLES compute shaders, EGL and MediaCodec.
+Native Android OpenGL ES 3.1+ renderer for **animated GLB scenes, optional GPU water, and hardware H.264 MP4 export**. Final frames are rendered on the Android device. The runtime uses tinygltf, GLM, GLES compute shaders, EGL and MediaCodec.
 
 Version **1.1.0** adds scene animation to the existing Real Water app. Previously the loader drew meshes without evaluating glTF nodes, animation or authored cameras. This made full engineering animations incompatible even when individual water scenes worked.
+
+## Hot 30 compatibility build (1.3.1-hot30)
+
+The debug APK uses the separate application ID `com.fluidrenderer.app.hot30`, so it
+can be installed alongside older Prism/Fluid Renderer builds even when the
+debug signing keys differ. Android 8.0+ and ARM64/ARM32 are unchanged. The app
+now advertises the GLES 3.1 minimum actually used by its shaders, displays the
+device's GPU renderer/version, and detects unsupported graphics capabilities.
+
+- GPUs with fewer than four vertex shader storage blocks (or eight binding
+  points) use RGBA32F vertex data textures for skinning and morphs, including
+  the shadow pass. All authored joints, influences and morphs are retained.
+- GPU water uses zero-copy vertex attributes for particle/splash drawing if
+  the vertex stage exposes no SSBO blocks. It still requires GLES compute,
+  six binding points, 128-invocation workgroups and renderable float color.
+- Float framebuffer formats are probed at runtime. RGBA16F is supported as
+  an alternative to RG16F for depth and thickness. Scene-only rendering
+  can fall back to RGBA8 if necessary; GPU fluid reports a clear error.
+- Recordable EGL configs no longer require a window depth buffer; the
+  renderer's own offscreen depth targets are unchanged. Hardware H.264
+  encoding includes MediaTek vendor codecs and retries without optional
+  color-aspect metadata when necessary.
+- Non-compatible custom project vertex shader overrides require adaptation
+  on the fallback path; the app reports an error rather than silently
+  replacing project-specific rendering.
+
+Download the Actions artifact ZIP, extract it, then install **app-debug.apk**
+(not the outer ZIP renamed to .apk). Start with 720×1280, 30 FPS and LOW water
+for a first test, then raise quality/resolution if stable. No authored texture
+resolution or scene timing is automatically reduced. A desktop GLES smoke
+test is not physical Hot 30 validation.
 
 ## Install and render
 
@@ -11,7 +42,7 @@ Version **1.1.0** adds scene animation to the existing Real Water app. Previousl
 3. Preview, choose resolution/FPS/fluid quality, choose an output MP4 location and render. Start with 720×1280, 30 FPS and MEDIUM for Borewell.
 4. Keep the app in the foreground. Pause retains the active GPU simulation state; resume continues that export.
 
-The review APK uses `com.fluidrenderer.app.unified`, so it can install alongside an older debug APK with a different signing key without deleting existing projects. Production updates should use the production installation's persistent signing key.
+The Hot 30 debug APK uses `com.fluidrenderer.app.hot30`, so it can install alongside an older debug APK with a different signing key without deleting existing projects. Production updates should use the production installation's persistent signing key.
 
 An interrupted or closed render restarts at frame zero. Progress checkpoints are diagnostic metadata, not serialized GPU/encoder state. MP4 completion is reported only after the encoder drains and the muxer finishes.
 
@@ -174,7 +205,7 @@ Host tests require g++, Python 3, EGL and GLES development headers/libraries (Ub
 bash tests/run_native_tests.sh
 ```
 
-Tests cover both schemas and invalid inputs; accessor/hierarchy/interpolation behavior; KTX decoding; actual GLES shader compilation and drawing; GPU reset/replay, wetness and delayed emission. Generated fixtures exercise animated cameras, morphs, skinning, color and transparency. JVM tests check import paths, wrapped roots, transactional failure and frame counts. Software Mesa is only a correctness test environment, not a phone performance measurement or a final video renderer.
+Tests cover both schemas and invalid inputs; accessor/hierarchy/interpolation behavior; KTX decoding; actual GLES shader compilation and drawing; GPU reset/replay, wetness and delayed emission. Generated fixtures exercise animated cameras, morphs, skinning, color and transparency. JVM tests check import paths, wrapped roots, transactional failure and frame counts. The tests also force the texture/attribute fallback with GLES 3.1 and RGBA16F fluid targets. Software Mesa is only a correctness test environment, not a phone performance measurement or a final video renderer.
 
 The actual corrected Borewell GLB was also loaded and rendered at 0, 8, 22, 32, 45 and 58 seconds: 501 nodes, 218 meshes and 512 animation channels. These are representative scene-state checks, not a complete phone/MediaCodec run.
 

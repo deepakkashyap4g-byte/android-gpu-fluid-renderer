@@ -18,6 +18,7 @@
 int main(int argc, char** argv) {
     if (argc < 2) { std::cerr << "usage: smoke_gles PROJECT [PPM_PREFIX] [SECONDS ...]\n"; return 2; }
     constexpr int width = 180, height = 320;
+    const bool forceCompat = std::getenv("RENDERER_FORCE_COMPAT") != nullptr;
     auto platformDisplay = reinterpret_cast<PFNEGLGETPLATFORMDISPLAYEXTPROC>(eglGetProcAddress("eglGetPlatformDisplayEXT"));
     EGLDisplay display = platformDisplay ? platformDisplay(EGL_PLATFORM_SURFACELESS_MESA, EGL_DEFAULT_DISPLAY, nullptr)
                                          : eglGetDisplay(EGL_DEFAULT_DISPLAY);
@@ -29,21 +30,28 @@ int main(int argc, char** argv) {
     EGLConfig config;
     EGLint count;
     if (!eglChooseConfig(display, configAttrs, &config, 1, &count) || count == 0) return 4;
-    const EGLint contextAttrs[] = {EGL_CONTEXT_MAJOR_VERSION, 3, EGL_CONTEXT_MINOR_VERSION, 2, EGL_NONE};
+    const EGLint contextAttrs[] = {EGL_CONTEXT_MAJOR_VERSION, 3, EGL_CONTEXT_MINOR_VERSION, forceCompat ? 1 : 2, EGL_NONE};
     const EGLint surfaceAttrs[] = {EGL_WIDTH, width, EGL_HEIGHT, height, EGL_NONE};
     EGLContext context = eglCreateContext(display, config, EGL_NO_CONTEXT, contextAttrs);
     EGLSurface surface = eglCreatePbufferSurface(display, config, surfaceAttrs);
-    if (!eglMakeCurrent(display, surface, surface, context)) { std::cerr << "GLES 3.2 unavailable\n"; return 5; }
+    if (!eglMakeCurrent(display, surface, surface, context)) { std::cerr << "Requested GLES context unavailable\n"; return 5; }
     std::cout << "GLES: " << glGetString(GL_VERSION) << " | " << glGetString(GL_RENDERER) << '\n';
     ProjectConfig cfg;
     if (!cfg.loadFromDirectory(argv[1])) { std::cerr << cfg.getLastError() << '\n'; return 6; }
     GpuCapabilities caps;
     caps.probe();
+    if (forceCompat) {
+        caps.maxVertexSSBOBlocks = 0; // exercise water VBO fallback on every driver
+        if (caps.supportsColorBufferHalfFloat) {
+            caps.fluidDepthInternalFormat = GL_RGBA16F;
+            caps.fluidThicknessInternalFormat = GL_RGBA16F;
+        }
+    }
     FluidEngine fluid;
     GltfSceneRenderer scene;
     SSFRRenderer renderer;
     if (cfg.fluidEnabled && !fluid.init(cfg, caps, 0)) { std::cerr << fluid.getLastError() << '\n'; return 7; }
-    if (!scene.init(cfg)) { std::cerr << scene.getLastError() << '\n'; return 8; }
+    if (!scene.init(cfg, forceCompat)) { std::cerr << scene.getLastError() << '\n'; return 8; }
     if (!renderer.init(cfg, caps, width, height, cfg.presetLow.fluidBufferScale)) { std::cerr << renderer.getLastError() << '\n'; return 9; }
     if (glGetError() != GL_NO_ERROR) { std::cerr << "GL error after initialization\n"; return 10; }
     std::vector<float> times;

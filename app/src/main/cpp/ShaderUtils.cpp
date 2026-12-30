@@ -60,7 +60,11 @@ GLuint linkComputeProgram(const std::string& compPath) {
 }
 
 GLuint linkGraphicsProgram(const std::string& vertPath, const std::string& fragPath) {
-    GLuint vs = compileShader(GL_VERTEX_SHADER, readTextFile(vertPath), vertPath);
+    return linkGraphicsProgramSource(readTextFile(vertPath), vertPath, fragPath);
+}
+
+GLuint linkGraphicsProgramSource(const std::string& vertexSource, const std::string& vertPath, const std::string& fragPath) {
+    GLuint vs = compileShader(GL_VERTEX_SHADER, vertexSource, vertPath);
     GLuint fs = compileShader(GL_FRAGMENT_SHADER, readTextFile(fragPath), fragPath);
     if (!vs || !fs) {
         if (vs) glDeleteShader(vs);

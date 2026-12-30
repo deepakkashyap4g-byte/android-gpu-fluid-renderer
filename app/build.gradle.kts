@@ -12,8 +12,8 @@ android {
         applicationId = "com.fluidrenderer.app"
         minSdk = 26
         targetSdk = 35
-        versionCode = 4
-        versionName = "1.3.0"
+        versionCode = 5
+        versionName = "1.3.1-hot30"
 
         externalNativeBuild {
             cmake {
@@ -34,8 +34,8 @@ android {
         debug {
             isDebuggable = true
             // CI's temporary debug signing key can differ from older APKs.
-            // Install the review build alongside the existing app without deleting projects.
-            applicationIdSuffix = ".unified"
+            // Install the Hot 30 build alongside existing apps without deleting projects.
+            applicationIdSuffix = ".hot30"
         }
     }
 

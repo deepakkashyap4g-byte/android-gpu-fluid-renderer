@@ -10,6 +10,8 @@ if [[ -n "${RENDERER_GLES_INCLUDE:-}" ]]; then INCLUDES+=(-I"$RENDERER_GLES_INCL
 FLAGS=(-std=c++17 -O1 -fno-exceptions -DTINYGLTF_NOEXCEPTION -DJSON_NOEXCEPTION)
 LIBS=(-l:libEGL.so.1 -l:libGLESv2.so.2)
 
+g++ "${FLAGS[@]}" -I"$CPP" tests/vertex_shader_compat_test.cpp -o "$RENDERER_TEST_BUILD/vertex_shader_compat_test"
+"$RENDERER_TEST_BUILD/vertex_shader_compat_test"
 g++ "${FLAGS[@]}" "${INCLUDES[@]}" tests/project_config_test.cpp "$CPP/ProjectConfig.cpp" -o "$RENDERER_TEST_BUILD/project_config_test"
 "$RENDERER_TEST_BUILD/project_config_test" "$@"
 g++ "${FLAGS[@]}" "${INCLUDES[@]}" tests/gltf_runtime_test.cpp -o "$RENDERER_TEST_BUILD/gltf_runtime_test"
@@ -24,4 +26,6 @@ g++ "${FLAGS[@]}" "${INCLUDES[@]}" tests/smoke_gles.cpp \
 python3 tests/generate_smoke_projects.py "$RENDERER_TEST_BUILD/projects"
 LIBGL_ALWAYS_SOFTWARE=1 "$RENDERER_TEST_BUILD/smoke_gles" "$RENDERER_TEST_BUILD/projects/scene_only"
 LIBGL_ALWAYS_SOFTWARE=1 "$RENDERER_TEST_BUILD/smoke_gles" "$RENDERER_TEST_BUILD/projects/with_water"
+MESA_GLES_VERSION_OVERRIDE=3.1 RENDERER_FORCE_COMPAT=1 LIBGL_ALWAYS_SOFTWARE=1 "$RENDERER_TEST_BUILD/smoke_gles" "$RENDERER_TEST_BUILD/projects/scene_only"
+MESA_GLES_VERSION_OVERRIDE=3.1 RENDERER_FORCE_COMPAT=1 LIBGL_ALWAYS_SOFTWARE=1 "$RENDERER_TEST_BUILD/smoke_gles" "$RENDERER_TEST_BUILD/projects/with_water"
 printf 'Native regressions passed. Test binaries: %s\n' "$RENDERER_TEST_BUILD"

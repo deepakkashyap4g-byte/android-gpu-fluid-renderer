@@ -18,8 +18,8 @@ bool FluidEngine::init(const ProjectConfig& cfg, const GpuCapabilities& caps, in
     release();
     lastError_.clear();
     if (!cfg.fluidEnabled) return true;
-    if (!caps.supportsCompute || !caps.supportsColorBufferHalfFloat || caps.maxSSBOBindings < 6) {
-        lastError_ = "GPU fluid requires GLES 3.1 compute, six SSBO bindings and floating-point color buffers";
+    if (!caps.supportsCompute || !caps.supportsColorBufferHalfFloat || caps.maxSSBOBindings < 6 || caps.maxComputeWorkGroupInvocations < 128) {
+        lastError_ = "GPU fluid requires GLES 3.1 compute, six SSBO bindings, 128-invocation compute groups and floating-point color buffers";
         return false;
     }
 

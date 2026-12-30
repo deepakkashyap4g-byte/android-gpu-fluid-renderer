@@ -15,7 +15,7 @@ public:
     GltfSceneRenderer(const GltfSceneRenderer&) = delete;
     GltfSceneRenderer& operator=(const GltfSceneRenderer&) = delete;
 
-    bool init(const ProjectConfig& cfg);
+    bool init(const ProjectConfig& cfg, bool forceTextureDeformation = false);
     bool updateAnimation(const ProjectConfig& cfg, float timeSec);
     bool getCamera(float aspect, glm::mat4& view, glm::mat4& projection,
                    glm::vec3& cameraPosition) const;

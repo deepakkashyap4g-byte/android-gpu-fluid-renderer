@@ -1,5 +1,7 @@
 package com.fluidrenderer.app
 
+import android.app.ActivityManager
+import android.os.Build
 import android.content.Context
 import android.content.Intent
 import android.net.Uri
@@ -28,6 +30,7 @@ import javax.microedition.khronos.opengles.GL10
 
 class MainActivity : AppCompatActivity() {
     private lateinit var glView: ProjectSurfaceView
+    @Volatile private var gpuInfo = "Checking device GPU…"
     private lateinit var statusText: TextView
     private lateinit var telemetryText: TextView
     private lateinit var progressBar: ProgressBar
@@ -90,6 +93,15 @@ class MainActivity : AppCompatActivity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        val glEsVersion = (getSystemService(Context.ACTIVITY_SERVICE) as ActivityManager).deviceConfigurationInfo.reqGlEsVersion
+        if (glEsVersion != 0 && glEsVersion < 0x00030001) {
+            setContentView(TextView(this).apply {
+                setPadding(24, 32, 24, 24)
+                text = "This GPU reports OpenGL ES ${glEsVersion shr 16}.${glEsVersion and 0xffff}. GPU Scene & Water Renderer requires OpenGL ES 3.1 or newer. Device: ${Build.MODEL}"
+                textSize = 16f
+            })
+            return
+        }
         window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
         telemetryMonitor = TelemetryMonitor(this)
         checkpointManager = RenderCheckpointManager(this)
@@ -103,7 +115,7 @@ class MainActivity : AppCompatActivity() {
             else "Previous render stopped near frame ${checkpoint.lastCompletedFrame + 1}. Restart from frame 0 to rebuild water state."
             textSize = 14f
         }
-        telemetryText = TextView(this).apply { text = "Adreno GPU Cinema Renderer v1.3 • Bokeh DoF • Bloom • Clay Reveal"; textSize = 12f }
+        telemetryText = TextView(this).apply { text = gpuInfo; textSize = 12f }
         progressBar = ProgressBar(this, null, android.R.attr.progressBarStyleHorizontal).apply { max = 150 }
         resSpinner = Spinner(this)
         fpsSpinner = Spinner(this)
@@ -116,6 +128,10 @@ class MainActivity : AppCompatActivity() {
             setEGLContextClientVersion(3)
             setRenderer(object : GLSurfaceView.Renderer {
                 override fun onSurfaceCreated(gl: GL10?, config: EGLConfig?) {
+                    val renderer = GLES30.glGetString(GLES30.GL_RENDERER) ?: "Unknown GPU"
+                    val version = GLES30.glGetString(GLES30.GL_VERSION) ?: "Unknown OpenGL ES"
+                    gpuInfo = "${Build.MODEL} • $renderer • $version"
+                    runOnUiThread { if (!destroyed.get() && !isExporting.get()) telemetryText.text = gpuInfo }
                     previewReady = false
                     previewReloadRequested = true
                     previewFrame = 0
@@ -437,6 +453,7 @@ class MainActivity : AppCompatActivity() {
                 runOnUiThread {
                     if (!destroyed.get()) {
                         setBusy(false)
+                        telemetryText.text = gpuInfo
                         statusText.text = when {
                             error != null -> "Render error: ${error.message}"
                             renderCancelled.get() && finalized -> "Cancelled. Saved a $submittedFrames-frame partial MP4."

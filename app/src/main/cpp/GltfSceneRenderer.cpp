@@ -10,6 +10,7 @@
 #include "GltfEnvironment.h"
 #include "ScenePhysics.h"
 #include "ShaderUtils.h"
+#include "VertexShaderCompat.h"
 #include <glm/gtc/type_ptr.hpp>
 #include <glm/gtc/matrix_transform.hpp>
 #include <android/log.h>
@@ -49,6 +50,7 @@ struct Material {
 };
 struct Primitive {
     GLuint vao = 0, vbo = 0, ebo = 0, morphBuffer = 0, influenceBuffer = 0;
+    GLuint morphTexture = 0, influenceTexture = 0;
     GLsizei count = 0;
     GLenum mode = GL_TRIANGLES;
     int vertexCount = 0, targetCount = 0, influenceSets = 0;
@@ -72,6 +74,8 @@ struct Asset {
             if(primitive.vao)glDeleteVertexArrays(1,&primitive.vao);
             const std::array<GLuint,4> objects={primitive.vbo,primitive.ebo,primitive.morphBuffer,primitive.influenceBuffer};
             glDeleteBuffers(GLsizei(objects.size()),objects.data());
+            const std::array<GLuint,2> deformationTextures={primitive.morphTexture, primitive.influenceTexture};
+            glDeleteTextures(GLsizei(deformationTextures.size()),deformationTextures.data());
         }
         if(!ownedTextures.empty())glDeleteTextures(GLsizei(ownedTextures.size()),ownedTextures.data());
     }
@@ -173,8 +177,10 @@ GLuint compileInlineShader(GLenum type, const char* source) {
     return shader;
 }
 
-GLuint linkShadowProgram() {
-    GLuint vs = compileInlineShader(GL_VERTEX_SHADER, kShadowVertSrc);
+GLuint linkShadowProgram(bool textureDeformation) {
+    std::string source(kShadowVertSrc);
+    if (textureDeformation && !vertexcompat::deformWithTextures(source, true)) return 0;
+    GLuint vs = compileInlineShader(GL_VERTEX_SHADER, source.c_str());
     GLuint fs = compileInlineShader(GL_FRAGMENT_SHADER, kShadowFragSrc);
     if (!vs || !fs) {
         if (vs) glDeleteShader(vs);
@@ -217,6 +223,9 @@ struct GltfSceneRenderer::Impl {
     GLint shadowWindParamsLoc = -1, shadowWindTimeLoc = -1;
     scenephysics::ScenePhysicsSystem physics;
     GLuint morphWeights = 0, jointMatrices = 0, dummyBuffer = 0;
+    GLuint weightTexture = 0, jointTexture = 0, dummyDataTexture = 0;
+    bool textureDeformation = false;
+    size_t maxDeformBytes = 0;
     float iblMaxLod = 0;
     GLint maxTexture = 0;
     GLint64 maxSsbo = 0;
@@ -371,6 +380,32 @@ struct GltfSceneRenderer::Impl {
         glBufferData(GL_SHADER_STORAGE_BUFFER, GLsizeiptr(bytes), data, GL_STATIC_DRAW);
         return checkGl(label);
     }
+    // Store vec4 data in a 2-D RGBA32F texture. No float render-target extension
+    // is needed: only nearest texelFetch is used. Allocate only the last partial row.
+    bool dataTexture(GLuint& texture, const void* data, size_t texels, int unit, const char* label) {
+        if (!data || texels == 0 || texels > maxDeformBytes / 16u)
+            return fail(std::string(label) + " exceeds the GPU deformation texture limit");
+        const size_t width = std::min(size_t(maxTexture), texels);
+        const size_t height = (texels + width - 1u) / width;
+        if (height > size_t(maxTexture)) return fail("Deformation texture exceeds GPU dimensions");
+        glActiveTexture(GL_TEXTURE0 + GLenum(unit));
+        if (!texture) glGenTextures(1, &texture);
+        glBindTexture(GL_TEXTURE_2D, texture);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+        if (texels % width == 0) {
+            glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA32F, GLsizei(width), GLsizei(height), 0, GL_RGBA, GL_FLOAT, data);
+        } else {
+            glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA32F, GLsizei(width), GLsizei(height), 0, GL_RGBA, GL_FLOAT, nullptr);
+            const size_t rows = texels / width;
+            if (rows) glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, GLsizei(width), GLsizei(rows), GL_RGBA, GL_FLOAT, data);
+            const auto* lastRow = static_cast<const unsigned char*>(data) + rows * width * 16u;
+            glTexSubImage2D(GL_TEXTURE_2D, 0, 0, GLint(rows), GLsizei(texels % width), 1, GL_RGBA, GL_FLOAT, lastRow);
+        }
+        return checkGl(label);
+    }
     bool primitive(const tinygltf::Model& model, const tinygltf::Primitive& source,
                    const std::vector<GLuint>& images, Primitive& p) {
         const auto position = source.attributes.find("POSITION");
@@ -421,7 +456,7 @@ struct GltfSceneRenderer::Impl {
         if (!material(model, source.material, images, p.material)) return false;
         // Every glTF morph target is kept; no hidden four-target truncation.
         p.targetCount = int(source.targets.size());
-        if (count && source.targets.size() > size_t(maxSsbo) / count / sizeof(MorphDelta))
+        if (count && source.targets.size() > maxDeformBytes / count / sizeof(MorphDelta))
             return fail("Morph targets exceed this GPU's storage buffer limit");
         if (p.targetCount) {
             std::vector<MorphDelta> deltas(count * source.targets.size());
@@ -439,7 +474,9 @@ struct GltfSceneRenderer::Impl {
                     }
                 }
             }
-            if (!storage(p.morphBuffer, deltas.data(), deltas.size() * sizeof(MorphDelta), "Morph target upload")) return false;
+            if (textureDeformation) {
+                if (!dataTexture(p.morphTexture, deltas.data(), deltas.size() * 3u, 9, "Morph target texture")) return false;
+            } else if (!storage(p.morphBuffer, deltas.data(), deltas.size() * sizeof(MorphDelta), "Morph target upload")) return false;
         }
         // JOINTS_n/WEIGHTS_n sets are packed into one SSBO so a skin is not
         // silently reduced to four influences or a fixed uniform bone limit.
@@ -453,7 +490,7 @@ struct GltfSceneRenderer::Impl {
             }
         }
         if (p.influenceSets) {
-            if (size_t(p.influenceSets) > size_t(maxSsbo) / count / sizeof(Influence)) return fail("Skin influences exceed GPU buffer limit");
+            if (size_t(p.influenceSets) > maxDeformBytes / count / sizeof(Influence)) return fail("Skin influences exceed GPU buffer limit");
             std::vector<Influence> influences(count * size_t(p.influenceSets));
             for (int set = 0; set < p.influenceSets; ++set) {
                 const auto jointsName = "JOINTS_" + std::to_string(set), weightsName = "WEIGHTS_" + std::to_string(set);
@@ -470,7 +507,15 @@ struct GltfSceneRenderer::Impl {
                     }
                 }
             }
-            if (!storage(p.influenceBuffer, influences.data(), influences.size() * sizeof(Influence), "Skin influence upload")) return false;
+            if (textureDeformation) {
+                // glTF joint indices are <= 65535, exactly represented in float32.
+                std::vector<glm::vec4> packed(influences.size() * 2u);
+                for (size_t i = 0; i < influences.size(); ++i) {
+                    packed[i * 2u] = glm::vec4(influences[i].joints);
+                    packed[i * 2u + 1u] = influences[i].weights;
+                }
+                if (!dataTexture(p.influenceTexture, packed.data(), packed.size(), 12, "Skin influence texture")) return false;
+            } else if (!storage(p.influenceBuffer, influences.data(), influences.size() * sizeof(Influence), "Skin influence upload")) return false;
         }
         glGenVertexArrays(1, &p.vao); glBindVertexArray(p.vao);
         glGenBuffers(1, &p.vbo); glBindBuffer(GL_ARRAY_BUFFER, p.vbo);
@@ -582,7 +627,7 @@ struct GltfSceneRenderer::Impl {
         }
         for (const auto& node : asset.timeline.nodes) if (node.active && node.mesh >= 0 && node.skin >= 0) {
             const auto& skin = asset.timeline.skins[size_t(node.skin)];
-            if (skin.joints.empty() || skin.joints.size() > size_t(maxSsbo) / sizeof(glm::mat4)) return fail("Invalid or oversized glTF skin");
+            if (skin.joints.empty() || skin.joints.size() > maxDeformBytes / sizeof(glm::mat4)) return fail("Invalid or oversized glTF skin");
             for (const auto& p : asset.meshes[size_t(node.mesh)])
                 if (!p.influenceSets || p.maximumJoint >= skin.joints.size()) return fail("Skin joint attributes do not match the node's skin");
         }
@@ -631,8 +676,36 @@ struct GltfSceneRenderer::Impl {
         glUniformMatrix3fv(uniform(transform), 1, GL_FALSE, glm::value_ptr(binding.uvTransform));
         glUniform1i(uniform(uvSet), binding.uvSet);
     }
+    bool bindTextureDeformation(GLuint activeProgram, const Asset& asset, const Primitive& p, int nodeIndex) {
+        const auto& node = asset.timeline.nodes[size_t(nodeIndex)];
+        const bool skinned = node.skin >= 0 && p.influenceSets > 0;
+        if (p.targetCount) {
+            std::vector<glm::vec4> weights(size_t(p.targetCount), glm::vec4(0.0f));
+            for (size_t i = 0; i < weights.size() && i < node.pose.weights.size(); ++i)
+                weights[i].x = node.pose.weights[i];
+            if (!dataTexture(weightTexture, weights.data(), weights.size(), 10, "Morph weight texture")) return false;
+        }
+        if (skinned) {
+            const auto& skin = asset.timeline.skins[size_t(node.skin)];
+            const glm::mat4 inverseMesh = glm::inverse(node.world);
+            std::vector<glm::mat4> joints(skin.joints.size());
+            for (size_t i = 0; i < joints.size(); ++i)
+                joints[i] = inverseMesh * asset.timeline.nodes[size_t(skin.joints[i])].world * skin.inverseBind[i];
+            if (!dataTexture(jointTexture, joints.data(), joints.size() * 4u, 11, "Joint matrix texture")) return false;
+        }
+        auto bind = [&](int unit, GLuint texture, const char* name) {
+            glActiveTexture(GL_TEXTURE0 + GLenum(unit));
+            glBindTexture(GL_TEXTURE_2D, texture ? texture : dummyDataTexture);
+            glUniform1i(glGetUniformLocation(activeProgram, name), unit);
+        };
+        bind(9, p.morphTexture, "uMorphDataTex");
+        bind(10, p.targetCount ? weightTexture : 0, "uMorphWeightTex");
+        bind(11, skinned ? jointTexture : 0, "uJointDataTex");
+        bind(12, p.influenceTexture, "uInfluenceDataTex");
+        return true;
+    }
     bool initShadowMap() {
-        shadowProgram = linkShadowProgram();
+        shadowProgram = linkShadowProgram(textureDeformation);
         if (!shadowProgram) return false;
         shadowModelLoc = glGetUniformLocation(shadowProgram, "uModel");
         shadowLightMatLoc = glGetUniformLocation(shadowProgram, "uLightSpaceMatrix");
@@ -769,22 +842,26 @@ struct GltfSceneRenderer::Impl {
             if (m.doubleSided) glDisable(GL_CULL_FACE); else { glEnable(GL_CULL_FACE); glCullFace(GL_BACK); }
             glUniform1i(shadowVertLoc, p.vertexCount);
             glUniform1i(shadowMorphLoc, p.targetCount);
-            glBindBufferBase(GL_SHADER_STORAGE_BUFFER, 4, p.morphBuffer ? p.morphBuffer : dummyBuffer);
-            glBindBuffer(GL_SHADER_STORAGE_BUFFER, morphWeights);
-            if (p.targetCount) glBufferData(GL_SHADER_STORAGE_BUFFER, GLsizeiptr(node.pose.weights.size() * sizeof(float)), node.pose.weights.data(), GL_STREAM_DRAW);
-            glBindBufferBase(GL_SHADER_STORAGE_BUFFER, 5, morphWeights);
             const bool skinned = node.skin >= 0 && p.influenceSets > 0;
             glUniform1i(shadowInfLoc, skinned ? p.influenceSets : 0);
-            glBindBufferBase(GL_SHADER_STORAGE_BUFFER, 7, p.influenceBuffer ? p.influenceBuffer : dummyBuffer);
-            if (skinned) {
-                const auto& skin = asset.timeline.skins[size_t(node.skin)];
-                const glm::mat4 inverseMesh = glm::inverse(node.world);
-                std::vector<glm::mat4> joints(skin.joints.size());
-                for (size_t i = 0; i < joints.size(); ++i) joints[i] = inverseMesh * asset.timeline.nodes[size_t(skin.joints[i])].world * skin.inverseBind[i];
-                glBindBuffer(GL_SHADER_STORAGE_BUFFER, jointMatrices);
-                glBufferData(GL_SHADER_STORAGE_BUFFER, GLsizeiptr(joints.size() * sizeof(glm::mat4)), joints.data(), GL_STREAM_DRAW);
+            if (textureDeformation) {
+                if (!bindTextureDeformation(shadowProgram, asset, p, draw.node)) break;
+            } else {
+                glBindBufferBase(GL_SHADER_STORAGE_BUFFER, 4, p.morphBuffer ? p.morphBuffer : dummyBuffer);
+                glBindBuffer(GL_SHADER_STORAGE_BUFFER, morphWeights);
+                if (p.targetCount) glBufferData(GL_SHADER_STORAGE_BUFFER, GLsizeiptr(node.pose.weights.size() * sizeof(float)), node.pose.weights.data(), GL_STREAM_DRAW);
+                glBindBufferBase(GL_SHADER_STORAGE_BUFFER, 5, morphWeights);
+                glBindBufferBase(GL_SHADER_STORAGE_BUFFER, 7, p.influenceBuffer ? p.influenceBuffer : dummyBuffer);
+                if (skinned) {
+                    const auto& skin = asset.timeline.skins[size_t(node.skin)];
+                    const glm::mat4 inverseMesh = glm::inverse(node.world);
+                    std::vector<glm::mat4> joints(skin.joints.size());
+                    for (size_t i = 0; i < joints.size(); ++i) joints[i] = inverseMesh * asset.timeline.nodes[size_t(skin.joints[i])].world * skin.inverseBind[i];
+                    glBindBuffer(GL_SHADER_STORAGE_BUFFER, jointMatrices);
+                    glBufferData(GL_SHADER_STORAGE_BUFFER, GLsizeiptr(joints.size() * sizeof(glm::mat4)), joints.data(), GL_STREAM_DRAW);
+                }
+                glBindBufferBase(GL_SHADER_STORAGE_BUFFER, 6, jointMatrices);
             }
-            glBindBufferBase(GL_SHADER_STORAGE_BUFFER, 6, jointMatrices);
             glBindVertexArray(p.vao);
             glDrawElements(p.mode, p.count, GL_UNSIGNED_INT, nullptr);
         }
@@ -812,6 +889,7 @@ struct GltfSceneRenderer::Impl {
         }
         if (transparent) std::stable_sort(draws.begin(), draws.end(), [](const Draw& a, const Draw& b) { return a.distance > b.distance; });
         else renderShadowPass(cfg, draws);
+        if (!error.empty()) return;
         glUseProgram(program);
         glEnable(GL_DEPTH_TEST); glDepthFunc(GL_LEQUAL);
         glDepthMask(transparent ? GL_FALSE : GL_TRUE);
@@ -869,22 +947,26 @@ struct GltfSceneRenderer::Impl {
             if (m.doubleSided) glDisable(GL_CULL_FACE); else { glEnable(GL_CULL_FACE); glCullFace(GL_BACK); }
             glUniform1i(uniform("uVertexCount"), p.vertexCount);
             glUniform1i(uniform("uMorphCount"), p.targetCount);
-            glBindBufferBase(GL_SHADER_STORAGE_BUFFER, 4, p.morphBuffer ? p.morphBuffer : dummyBuffer);
-            glBindBuffer(GL_SHADER_STORAGE_BUFFER, morphWeights);
-            if (p.targetCount) glBufferData(GL_SHADER_STORAGE_BUFFER, GLsizeiptr(node.pose.weights.size() * sizeof(float)), node.pose.weights.data(), GL_STREAM_DRAW);
-            glBindBufferBase(GL_SHADER_STORAGE_BUFFER, 5, morphWeights);
             const bool skinned = node.skin >= 0 && p.influenceSets > 0;
             glUniform1i(uniform("uInfluenceSets"), skinned ? p.influenceSets : 0);
-            glBindBufferBase(GL_SHADER_STORAGE_BUFFER, 7, p.influenceBuffer ? p.influenceBuffer : dummyBuffer);
-            if (skinned) {
-                const auto& skin = asset.timeline.skins[size_t(node.skin)];
-                const glm::mat4 inverseMesh = glm::inverse(node.world);
-                std::vector<glm::mat4> joints(skin.joints.size());
-                for (size_t i = 0; i < joints.size(); ++i) joints[i] = inverseMesh * asset.timeline.nodes[size_t(skin.joints[i])].world * skin.inverseBind[i];
-                glBindBuffer(GL_SHADER_STORAGE_BUFFER, jointMatrices);
-                glBufferData(GL_SHADER_STORAGE_BUFFER, GLsizeiptr(joints.size() * sizeof(glm::mat4)), joints.data(), GL_STREAM_DRAW);
+            if (textureDeformation) {
+                if (!bindTextureDeformation(program, asset, p, draw.node)) break;
+            } else {
+                glBindBufferBase(GL_SHADER_STORAGE_BUFFER, 4, p.morphBuffer ? p.morphBuffer : dummyBuffer);
+                glBindBuffer(GL_SHADER_STORAGE_BUFFER, morphWeights);
+                if (p.targetCount) glBufferData(GL_SHADER_STORAGE_BUFFER, GLsizeiptr(node.pose.weights.size() * sizeof(float)), node.pose.weights.data(), GL_STREAM_DRAW);
+                glBindBufferBase(GL_SHADER_STORAGE_BUFFER, 5, morphWeights);
+                glBindBufferBase(GL_SHADER_STORAGE_BUFFER, 7, p.influenceBuffer ? p.influenceBuffer : dummyBuffer);
+                if (skinned) {
+                    const auto& skin = asset.timeline.skins[size_t(node.skin)];
+                    const glm::mat4 inverseMesh = glm::inverse(node.world);
+                    std::vector<glm::mat4> joints(skin.joints.size());
+                    for (size_t i = 0; i < joints.size(); ++i) joints[i] = inverseMesh * asset.timeline.nodes[size_t(skin.joints[i])].world * skin.inverseBind[i];
+                    glBindBuffer(GL_SHADER_STORAGE_BUFFER, jointMatrices);
+                    glBufferData(GL_SHADER_STORAGE_BUFFER, GLsizeiptr(joints.size() * sizeof(glm::mat4)), joints.data(), GL_STREAM_DRAW);
+                }
+                glBindBufferBase(GL_SHADER_STORAGE_BUFFER, 6, jointMatrices);
             }
-            glBindBufferBase(GL_SHADER_STORAGE_BUFFER, 6, jointMatrices);
             bindTexture("uAlbedoTex", "uBaseUvTransform", "uBaseUvSet", 0, m.base);
             bindTexture("uNormalTex", "uNormalUvTransform", "uNormalUvSet", 1, m.normal);
             bindTexture("uMetallicRoughnessTex", "uMrUvTransform", "uMrUvSet", 2, m.metallicRoughness);
@@ -913,17 +995,38 @@ struct GltfSceneRenderer::Impl {
 GltfSceneRenderer::GltfSceneRenderer() : impl_(new Impl) {}
 GltfSceneRenderer::~GltfSceneRenderer() = default;
 
-bool GltfSceneRenderer::init(const ProjectConfig& cfg) {
+bool GltfSceneRenderer::init(const ProjectConfig& cfg, bool forceTextureDeformation) {
     release();
     auto& state = *impl_;
     state.error.clear(); state.embeddedCamera = cfg.useEmbeddedCamera;
     glGetIntegerv(GL_MAX_TEXTURE_SIZE, &state.maxTexture);
     glGetInteger64v(GL_MAX_SHADER_STORAGE_BLOCK_SIZE, &state.maxSsbo);
     GLint vertexBlocks = 0; glGetIntegerv(GL_MAX_VERTEX_SHADER_STORAGE_BLOCKS, &vertexBlocks);
-    if (vertexBlocks < 4) return state.fail("GPU requires four vertex storage buffers for animated GLB morphs and skinning");
     GLint storageBindings = 0; glGetIntegerv(GL_MAX_SHADER_STORAGE_BUFFER_BINDINGS, &storageBindings);
-    if (storageBindings < 8) return state.fail("GPU requires eight shader storage buffer binding points for the combined scene and water pipeline");
-    state.program = ShaderUtils::linkGraphicsProgram(bundledPbrPath(cfg, "vert"), bundledPbrPath(cfg, "frag"));
+    state.textureDeformation = forceTextureDeformation || vertexBlocks < 4 || storageBindings < 8;
+    if (!state.textureDeformation) {
+        state.maxDeformBytes = size_t(std::min<uint64_t>(uint64_t(std::max<GLint64>(0, state.maxSsbo)),
+            uint64_t(std::numeric_limits<GLsizeiptr>::max())));
+        state.program = ShaderUtils::linkGraphicsProgram(bundledPbrPath(cfg, "vert"), bundledPbrPath(cfg, "frag"));
+        // Some drivers advertise SSBO counts but fail to link vertex SSBO shaders.
+        if (!state.program) state.textureDeformation = true;
+    }
+    if (state.textureDeformation) {
+        GLint vertexSamplers = 0, combinedSamplers = 0;
+        glGetIntegerv(GL_MAX_VERTEX_TEXTURE_IMAGE_UNITS, &vertexSamplers);
+        glGetIntegerv(GL_MAX_COMBINED_TEXTURE_IMAGE_UNITS, &combinedSamplers);
+        if (vertexSamplers < 4 || combinedSamplers < 13 || state.maxTexture < 1)
+            return state.fail("GPU lacks the vertex texture capacity for GLB skinning and morph targets");
+        state.maxDeformBytes = size_t(std::min<uint64_t>(
+            uint64_t(state.maxTexture) * uint64_t(state.maxTexture) * 16u,
+            uint64_t(std::numeric_limits<GLsizeiptr>::max())));
+        const std::string path = bundledPbrPath(cfg, "vert");
+        std::string source = ShaderUtils::readTextFile(path);
+        if (!vertexcompat::deformWithTextures(source, false))
+            return state.fail("Custom GLB vertex shader is not compatible with this GPU's texture deformation path");
+        state.program = ShaderUtils::linkGraphicsProgramSource(source, path, bundledPbrPath(cfg, "frag"));
+        LOGI("Using vertex-texture GLB deformation (vertex SSBOs=%d, bindings=%d)", vertexBlocks, storageBindings);
+    }
     if (!state.program) return state.fail("Animated glTF shader compilation failed");
     const unsigned char white[4] = {255, 255, 255, 255}, normal[4] = {128, 128, 255, 255}, dry[4] = {0, 0, 0, 0};
     state.white = state.texture8(white, 1, 1, 4); state.flatNormal = state.texture8(normal, 1, 1, 4); state.dry = state.texture8(dry, 1, 1, 4);
@@ -938,7 +1041,9 @@ bool GltfSceneRenderer::init(const ProjectConfig& cfg) {
         if (!state.ibl) return false;
     }
     const std::array<float, 16> zeros{};
-    if (!state.storage(state.dummyBuffer, zeros.data(), sizeof(zeros), "Empty deformation buffer") ||
+    if (state.textureDeformation) {
+        if (!state.dataTexture(state.dummyDataTexture, zeros.data(), 4, 9, "Empty deformation texture")) return false;
+    } else if (!state.storage(state.dummyBuffer, zeros.data(), sizeof(zeros), "Empty deformation buffer") ||
         !state.storage(state.morphWeights, zeros.data(), sizeof(zeros), "Morph weight buffer") ||
         !state.storage(state.jointMatrices, zeros.data(), sizeof(zeros), "Joint matrix buffer")) return false;
     state.assets.reserve(cfg.models.size());
@@ -1013,6 +1118,9 @@ void GltfSceneRenderer::release() {
     glDeleteBuffers(GLsizei(buffers.size()), buffers.data());
     state.program = state.white = state.flatNormal = state.dry = state.hdri = state.ibl = 0;
     state.morphWeights = state.jointMatrices = state.dummyBuffer = 0;
+    const std::array<GLuint, 3> dataTextures = {state.weightTexture, state.jointTexture, state.dummyDataTexture};
+    glDeleteTextures(GLsizei(dataTextures.size()), dataTextures.data());
+    state.weightTexture = state.jointTexture = state.dummyDataTexture = 0;
     state.shadowProgram = state.shadowFbo = state.shadowTex = 0;
     state.shadowsReady = false;
     state.physics.release();

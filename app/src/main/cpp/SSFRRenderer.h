@@ -30,7 +30,8 @@ private:
     GLuint progWater_ = 0;
     GLuint progSplash_ = 0;
     GLuint progPostAA_ = 0;
-    GLuint emptyVao_ = 0;
+    GLuint emptyVao_ = 0, particleVao_ = 0, splashVao_ = 0;
+    bool waterVertexAttributes_ = false;
 
     // Pass 1: Opaque scene FBO
     GLuint fboScene_ = 0, texSceneColor_ = 0, texSceneDepth_ = 0;
