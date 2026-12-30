@@ -11,6 +11,7 @@
 #include "GltfSceneRenderer.h"
 #include "SSFRRenderer.h"
 #include "EGLSurfaceBridge.h"
+#include "EncoderRotation.h"
 
 struct RenderSession {
     GpuCapabilities caps;
@@ -19,6 +20,7 @@ struct RenderSession {
     GltfSceneRenderer scene;
     SSFRRenderer ssfr;
     EGLSurfaceBridge egl;
+    EncoderRotation rotation;
     EGLContext ownerContext = EGL_NO_CONTEXT;
     std::thread::id ownerThread = std::this_thread::get_id();
     int lastSimulationFrame = -1;
@@ -35,6 +37,7 @@ static std::string gPreviewError, gExportError;
 // deleting their old integer IDs in a replacement context could delete unrelated new objects.
 static void releaseObjects(RenderSession& session) {
     if (session.ownerContext != EGL_NO_CONTEXT && session.ownerContext == eglGetCurrentContext()) {
+        session.rotation.release();
         session.ssfr.release();
         session.scene.release();
         session.fluid.release();
@@ -104,7 +107,7 @@ static bool drawFrame(RenderSession& session, int frameIndex, float fps, std::st
     }
     session.lastSimulationFrame = frameIndex;
     session.lastFrameDt = dt;
-    if (!session.ssfr.renderFrame(session.cfg, session.fluid, session.scene, frameIndex, frameIndex * dt, 0)) {
+    if (!session.ssfr.renderFrame(session.cfg, session.fluid, session.scene, frameIndex, frameIndex * dt, session.rotation.target())) {
         error = session.ssfr.getLastError();
         session.loaded = false;
         return false;
@@ -155,7 +158,7 @@ Java_com_fluidrenderer_app_NativeFluidRenderer_nativeGetTimings(JNIEnv* env, job
 
 JNIEXPORT jboolean JNICALL
 Java_com_fluidrenderer_app_NativeFluidRenderer_nativeStartExport(
-        JNIEnv* env, jobject, jobject surface, jstring jDir, jint width, jint height, jint qualityIdx) {
+        JNIEnv* env, jobject, jobject surface, jstring jDir, jint width, jint height, jint qualityIdx, jint rotationDegrees) {
     std::lock_guard<std::mutex> lock(gExportMutex);
     // Native sessions outlive an Activity while its export worker finishes cancelling.
     // A replacement Activity must not release a context still current on that worker.
@@ -171,6 +174,7 @@ Java_com_fluidrenderer_app_NativeFluidRenderer_nativeStartExport(
     }
     gExportError.clear();
     if (!surface || !jDir) { gExportError = "Missing encoder surface or project directory"; return JNI_FALSE; }
+    if (rotationDegrees != 0 && rotationDegrees != 90) { gExportError = "Invalid encoder rotation"; return JNI_FALSE; }
     ANativeWindow* window = ANativeWindow_fromSurface(env, surface);
     if (!window) { gExportError = "Could not acquire the hardware encoder surface"; return JNI_FALSE; }
     gExport = std::make_unique<RenderSession>();
@@ -187,6 +191,7 @@ Java_com_fluidrenderer_app_NativeFluidRenderer_nativeStartExport(
     if (dir) {
         ok = initializeSession(*gExport, dir, width, height, qualityIdx, gExportError);
         env->ReleaseStringUTFChars(jDir, dir);
+        if (ok && rotationDegrees == 90) ok = gExport->rotation.init(width, height, gExportError);
     }
     if (!ok) {
         releaseObjects(*gExport);
@@ -210,6 +215,10 @@ Java_com_fluidrenderer_app_NativeFluidRenderer_nativeRenderExportFrame(
         return JNI_FALSE;
     }
     if (!drawFrame(*gExport, frameIdx, fps, gExportError)) return JNI_FALSE;
+    if (gExport->rotation.target() && !gExport->rotation.present()) {
+        gExportError = "Could not rotate the portrait frame for the encoder";
+        return JNI_FALSE;
+    }
     if (!gExport->egl.setPresentationTimeNs(ptsNs) || !gExport->egl.swapBuffers()) {
         gExportError = "Could not submit a frame to the hardware encoder";
         return JNI_FALSE;

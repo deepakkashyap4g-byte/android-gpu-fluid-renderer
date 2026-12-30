@@ -9,6 +9,7 @@ import android.os.Build
 import android.os.ParcelFileDescriptor
 import android.os.SystemClock
 import android.view.Surface
+import android.util.Log
 
 /** Surface input stays on the phone GPU; the selected codec must be hardware. */
 class VideoEncoder(
@@ -24,6 +25,8 @@ class VideoEncoder(
     val inputSurface: Surface get() = checkNotNull(surface)
     var codecName: String = ""
         private set
+    var rotationDegrees: Int = 0
+        private set
     private var trackIndex = -1
     private var muxerStarted = false
     private var eosSignalled = false
@@ -34,57 +37,77 @@ class VideoEncoder(
 
     init {
         try {
-            val candidates = MediaCodecList(MediaCodecList.REGULAR_CODECS).codecInfos
+            // Vendor capability tables can reject rotated sizes or mislabel MTK codecs.
+            // Treat metadata as diagnostics. configure/createInputSurface/start decides support.
+            val diagnostics = mutableListOf<String>()
+            val candidates = MediaCodecList(MediaCodecList.ALL_CODECS).codecInfos
                 .filter { info ->
                     info.isEncoder && info.supportedTypes.any { it.equals(MediaFormat.MIMETYPE_VIDEO_AVC, true) } &&
-                        if (Build.VERSION.SDK_INT >= 29) {
-                            !info.isSoftwareOnly && (info.isHardwareAccelerated ||
-                                info.name.startsWith("c2.mtk.", true) || info.name.startsWith("OMX.MTK.", true))
-                        } else {
-                            !info.name.startsWith("OMX.google.", true) && !info.name.startsWith("c2.android.", true)
-                        }
+                        EncoderPlan.hardwareCandidate(info.name,
+                            Build.VERSION.SDK_INT >= 29 && info.isSoftwareOnly,
+                            Build.VERSION.SDK_INT < 29 || info.isHardwareAccelerated)
                 }
+                .distinctBy { it.name.lowercase(java.util.Locale.ROOT) }
                 .sortedBy { if (Build.VERSION.SDK_INT >= 29 && it.isHardwareAccelerated) 0 else 1 }
-            var lastError: Throwable? = null
-            candidateLoop@ for (info in candidates) {
-                val caps = runCatching { info.getCapabilitiesForType(MediaFormat.MIMETYPE_VIDEO_AVC) }.getOrNull() ?: continue
-                if (!caps.colorFormats.contains(MediaCodecInfo.CodecCapabilities.COLOR_FormatSurface)) continue
-                val video = caps.videoCapabilities ?: continue
-                if (!runCatching { video.areSizeAndRateSupported(width, height, fps.toDouble()) }.getOrDefault(false)) continue
-                // Some vendor encoders reject explicit optional color-aspect keys.
-                // First preserve BT.709, then retry with the codec's defaults.
-                for (colorMetadata in listOf(true, false)) {
-                    var attempt: MediaCodec? = null
-                    var attemptSurface: Surface? = null
-                    try {
-                        val format = MediaFormat.createVideoFormat(MediaFormat.MIMETYPE_VIDEO_AVC, width, height).apply {
-                            setInteger(MediaFormat.KEY_COLOR_FORMAT, MediaCodecInfo.CodecCapabilities.COLOR_FormatSurface)
-                            setInteger(MediaFormat.KEY_BIT_RATE, bitrate.coerceIn(video.bitrateRange.lower, video.bitrateRange.upper))
-                            setInteger(MediaFormat.KEY_FRAME_RATE, fps)
-                            setInteger(MediaFormat.KEY_I_FRAME_INTERVAL, 1)
-                            if (colorMetadata) {
-                                setInteger(MediaFormat.KEY_COLOR_STANDARD, MediaFormat.COLOR_STANDARD_BT709)
-                                setInteger(MediaFormat.KEY_COLOR_TRANSFER, MediaFormat.COLOR_TRANSFER_SDR_VIDEO)
-                                setInteger(MediaFormat.KEY_COLOR_RANGE, MediaFormat.COLOR_RANGE_LIMITED)
+            candidateLoop@ for (geometry in EncoderPlan.geometries(width, height)) {
+                for (info in candidates) {
+                    val caps = runCatching { info.getCapabilitiesForType(MediaFormat.MIMETYPE_VIDEO_AVC) }.getOrNull()
+                    val video = caps?.videoCapabilities
+                    val advertised = runCatching {
+                        video?.areSizeAndRateSupported(geometry.width, geometry.height, fps.toDouble())
+                    }.getOrNull()
+                    Log.i("VideoEncoder", "Probe ${info.name} ${geometry.width}x${geometry.height} @$fps advertised=$advertised surface=${caps?.colorFormats?.contains(MediaCodecInfo.CodecCapabilities.COLOR_FormatSurface)}")
+                    // BT.709, vendor defaults, then a conservative AVC baseline/bitrate retry.
+                    for (mode in 0..2) {
+                        var attempt: MediaCodec? = null
+                        var attemptSurface: Surface? = null
+                        var started = false
+                        try {
+                            val requestedBitrate = if (mode == 2) minOf(bitrate, 8_000_000) else bitrate
+                            val selectedBitrate = video?.bitrateRange?.let { requestedBitrate.coerceIn(it.lower, it.upper) } ?: requestedBitrate
+                            val format = MediaFormat.createVideoFormat(MediaFormat.MIMETYPE_VIDEO_AVC, geometry.width, geometry.height).apply {
+                                setInteger(MediaFormat.KEY_COLOR_FORMAT, MediaCodecInfo.CodecCapabilities.COLOR_FormatSurface)
+                                setInteger(MediaFormat.KEY_BIT_RATE, selectedBitrate)
+                                setInteger(MediaFormat.KEY_FRAME_RATE, fps)
+                                setInteger(MediaFormat.KEY_I_FRAME_INTERVAL, 1)
+                                if (mode == 0) {
+                                    setInteger(MediaFormat.KEY_COLOR_STANDARD, MediaFormat.COLOR_STANDARD_BT709)
+                                    setInteger(MediaFormat.KEY_COLOR_TRANSFER, MediaFormat.COLOR_TRANSFER_SDR_VIDEO)
+                                    setInteger(MediaFormat.KEY_COLOR_RANGE, MediaFormat.COLOR_RANGE_LIMITED)
+                                }
+                                if (mode == 2) setInteger(MediaFormat.KEY_PROFILE, MediaCodecInfo.CodecProfileLevel.AVCProfileBaseline)
                             }
+                            attempt = MediaCodec.createByCodecName(info.name)
+                            attempt.configure(format, null, null, MediaCodec.CONFIGURE_FLAG_ENCODE)
+                            attemptSurface = attempt.createInputSurface()
+                            attempt.start()
+                            started = true
+                            codec = attempt
+                            surface = attemptSurface
+                            rotationDegrees = geometry.rotation
+                            codecName = "${info.name} • ${geometry.width}×${geometry.height}" +
+                                if (geometry.rotation != 0) " → portrait" else ""
+                            break@candidateLoop
+                        } catch (error: Exception) {
+                            val detail = "${info.name} ${geometry.width}x${geometry.height} mode=$mode: ${error.javaClass.simpleName}: ${error.message}" +
+                                if (error is MediaCodec.CodecException) " [${error.diagnosticInfo}]" else ""
+                            diagnostics.add(detail)
+                            Log.w("VideoEncoder", detail, error)
+                            if (started) runCatching { attempt?.stop() }
+                            runCatching { attemptSurface?.release() }
+                            runCatching { attempt?.release() }
                         }
-                        attempt = MediaCodec.createByCodecName(info.name)
-                        attempt.configure(format, null, null, MediaCodec.CONFIGURE_FLAG_ENCODE)
-                        attemptSurface = attempt.createInputSurface()
-                        attempt.start()
-                        codec = attempt
-                        surface = attemptSurface
-                        codecName = info.name + if (colorMetadata) "" else " (default color)"
-                        break@candidateLoop
-                    } catch (error: Exception) {
-                        lastError = error
-                        runCatching { attempt?.release() }
-                        runCatching { attemptSurface?.release() }
                     }
                 }
             }
-            check(codec != null) { "No hardware H.264 encoder accepts $width × $height at $fps FPS. ${lastError?.message.orEmpty()}" }
-            muxer = MediaMuxer(outputFd.fileDescriptor, MediaMuxer.OutputFormat.MUXER_OUTPUT_MPEG_4)
+            check(codec != null) {
+                "Hardware AVC export failed for $width × $height at $fps FPS on ${Build.MODEL}. " +
+                    if (candidates.isEmpty()) "No vendor AVC encoder was listed."
+                    else diagnostics.takeLast(6).joinToString(" | ")
+            }
+            muxer = MediaMuxer(outputFd.fileDescriptor, MediaMuxer.OutputFormat.MUXER_OUTPUT_MPEG_4).apply {
+                setOrientationHint(rotationDegrees)
+            }
         } catch (error: Throwable) {
             close()
             throw error

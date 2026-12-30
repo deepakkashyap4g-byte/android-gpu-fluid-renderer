@@ -405,7 +405,7 @@ class MainActivity : AppCompatActivity() {
                 val descriptor = contentResolver.openFileDescriptor(outputUri, "rw") ?: error("Cannot open MP4 destination")
                 val activeEncoder = VideoEncoder(width, height, fps, if (width >= 1080) 14_000_000 else 8_000_000, descriptor)
                 encoder = activeEncoder
-                check(NativeFluidRenderer.nativeStartExport(activeEncoder.inputSurface, project.rootDir.absolutePath, width, height, quality)) {
+                check(NativeFluidRenderer.nativeStartExport(activeEncoder.inputSurface, project.rootDir.absolutePath, width, height, quality, activeEncoder.rotationDegrees)) {
                     NativeFluidRenderer.nativeLastError(true).ifBlank { "Cannot initialize GPU export" }
                 }
                 nativeStarted = true
